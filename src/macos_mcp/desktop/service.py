@@ -578,11 +578,6 @@ class Desktop:
             d["pixel_left"] = pixel_left_acc
             pixel_left_acc += d["pixel_width"]
 
-        virtual_left = display_infos[0]["logical_left"] if display_infos else 0
-        virtual_top = (
-            min(d["logical_top"] for d in display_infos) if display_infos else 0
-        )
-
         def _find_display(lx: float, ly: float) -> Optional[dict]:
             for d in display_infos:
                 if (
@@ -591,20 +586,6 @@ class Desktop:
                 ):
                     return d
             return None
-
-        def _logical_to_pixel(lx: float, ly: float) -> tuple[int, int]:
-            d = _find_display(lx, ly)
-            if d:
-                px = d["pixel_left"] + int((lx - d["logical_left"]) * d["scale"])
-                py = int((ly - d["logical_top"]) * d["scale"])
-                return px, py
-            # Fallback: use average scale across all displays
-            avg_scale = img.width / max(
-                sum(d["logical_width"] for d in display_infos), 1
-            )
-            return int((lx - virtual_left) * avg_scale), int(
-                (ly - virtual_top) * avg_scale
-            )
 
         # Font sized to main display scale
         dpi_scale = display_infos[0]["scale"] if display_infos else ax.GetDPIScale()
@@ -632,22 +613,24 @@ class Desktop:
             cx = (box.left + box.right) / 2
             cy = (box.top + box.bottom) / 2
             d = _find_display(cx, cy)
-            if d:
-                s = d["scale"]
-                pl = d["pixel_left"]
-                dl = d["logical_left"]
-                dt = d["logical_top"]
-                x1 = pl + int((box.left - dl) * s) + padding
-                y1 = int((box.top - dt) * s) + padding
-                x2 = pl + int((box.right - dl) * s) + padding
-                y2 = int((box.bottom - dt) * s) + padding
-            else:
-                x1, y1 = _logical_to_pixel(box.left, box.top)
-                x2, y2 = _logical_to_pixel(box.right, box.bottom)
-                x1 += padding
-                y1 += padding
-                x2 += padding
-                y2 += padding
+            if d is None or d["pixel_left"] >= img.width:
+                # Element is not on any display (e.g. menu-bar items pushed
+                # off-screen by Ice/Bartender), or on a display that is not in
+                # the captured image; nothing visible to annotate.
+                return
+            s = d["scale"]
+            pl = d["pixel_left"]
+            dl = d["logical_left"]
+            dt = d["logical_top"]
+            x1 = pl + int((box.left - dl) * s) + padding
+            y1 = int((box.top - dt) * s) + padding
+            x2 = pl + int((box.right - dl) * s) + padding
+            y2 = int((box.bottom - dt) * s) + padding
+            # Clamp to the image and drop boxes that end up empty.
+            x1, x2 = sorted((max(0, min(x1, width - 1)), max(0, min(x2, width - 1))))
+            y1, y2 = sorted((max(0, min(y1, height - 1)), max(0, min(y2, height - 1))))
+            if x2 <= x1 or y2 <= y1:
+                return
 
             # Deterministic color per label
             random.seed(label)
