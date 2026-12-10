@@ -720,3 +720,82 @@ class TestDesktopAsyncAPI:
 
         await asyncio.gather(desktop.async_click((1, 2)), ticker())
         assert order == ["ticker", "click"], "event loop was blocked during async_click"
+
+
+# A 2x built-in display at the origin and a 2x external display placed
+# above it. Only the built-in display is present in the captured image.
+_STACKED_DISPLAYS = (
+    {
+        "logical_left": 0.0,
+        "logical_top": 0.0,
+        "logical_width": 1512.0,
+        "logical_height": 982.0,
+        "pixel_width": 3024,
+        "pixel_height": 1964,
+        "scale": 2.0,
+    },
+    {
+        "logical_left": 0.0,
+        "logical_top": -1440.0,
+        "logical_width": 2560.0,
+        "logical_height": 1440.0,
+        "pixel_width": 5120,
+        "pixel_height": 2880,
+        "scale": 2.0,
+    },
+)
+
+
+@pytest.mark.unit
+class TestDesktopAnnotatedScreenshot:
+    """Tests for Desktop.get_annotated_screenshot with multi-display layouts."""
+
+    @staticmethod
+    def _node(left, top, right, bottom):
+        from macos_mcp.tree.views import TreeElementNode
+
+        box = BoundingBox(
+            left=left,
+            top=top,
+            right=right,
+            bottom=bottom,
+            width=right - left,
+            height=bottom - top,
+        )
+        return TreeElementNode(bounding_box=box, center=box.get_center(), name="item")
+
+    @pytest.fixture
+    def annotate(self, mocker):
+        from PIL import Image
+
+        mocker.patch(
+            "macos_mcp.desktop.service.ax.GetPerDisplayInfo",
+            return_value=[dict(d) for d in _STACKED_DISPLAYS],
+        )
+        desktop = Desktop()
+        image = Image.new("RGB", (3024, 1964), color=(0, 0, 0))
+
+        def _annotate(nodes):
+            return desktop.get_annotated_screenshot(
+                nodes=nodes, image=image.copy()
+            ).tobytes()
+
+        return _annotate
+
+    def test_element_spanning_off_screen_area_is_skipped(self, annotate):
+        """A menu-bar item hidden far off-screen (e.g. by Ice) must not raise."""
+        # Previously the two corners were mapped through different coordinate
+        # systems, producing y1 > y0 and a ValueError from ImageDraw.rectangle.
+        assert annotate([self._node(-4144, 4, 858, 28)]) == annotate([])
+
+    def test_element_on_display_missing_from_capture_is_skipped(self, annotate):
+        """Elements on a display missing from the capture are not drawn."""
+        assert annotate([self._node(100, -1000, 300, -950)]) == annotate([])
+
+    def test_element_on_captured_display_is_annotated(self, annotate):
+        """Visible elements are still annotated."""
+        assert annotate([self._node(100, 100, 300, 150)]) != annotate([])
+
+    def test_element_partially_outside_image_is_clipped(self, annotate):
+        """An element running past the display edge is clipped, not dropped."""
+        assert annotate([self._node(1400, 900, 1600, 960)]) != annotate([])
