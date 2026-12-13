@@ -60,7 +60,7 @@ async def test_snapshot_reports_missing_screenshot_to_the_caller(mocker):
         mocker.MagicMock(async_get_state=mocker.AsyncMock(return_value=state)),
     )
 
-    result = await server.state_tool(use_vision=True)
+    result = await server.state_tool.fn(use_vision=True)
 
     assert len(result) == 1, "no image should be attached when capture failed"
     assert "Screenshot capture failed" in result[0]
