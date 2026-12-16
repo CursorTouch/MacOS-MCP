@@ -369,9 +369,9 @@ class TextRangeMixin:
         The macOS counterpart to UIA's GetAllWordBoundingBoxes. macOS has no
         TextUnit.Word -- there is no ExpandToEnclosingUnit for plain text
         controls -- so words are tokenised here as whitespace-delimited runs
-        and mapped back to character ranges. That keeps trailing punctuation
-        attached ("dog." is one token), which is what you want for a clickable
-        target rather than a linguistic word.
+        to keep trailing punctuation attached ("dog." is one token). Python
+        match offsets count code points, so we convert them to UTF-16 code
+        units before splitting words across AX line ranges.
 
         Args:
             shrink_to_font: trim each rect from the line box down to the
@@ -396,15 +396,21 @@ class TextRangeMixin:
         if not text:
             return None
 
-        lines = self._line_table(len(text))
+        lines = self._line_table(full.length)
         font_size = self._document_font_size() if shrink_to_font else None
 
         words: List[Tuple[str, List[Rect]]] = []
+        extra_units = 0
         for match in re.finditer(r"\S+", text):
+            # Each non-BMP code point takes one extra UTF-16 unit. All
+            # whitespace fits in one unit, so only words add to the offset.
+            word = match.group()
+            start = match.start() + extra_units
+            extra_units += sum(ord(char) > 0xFFFF for char in word)
+            end = match.end() + extra_units
+
             rects: List[Rect] = []
-            for location, length in self._split_by_line(
-                match.start(), match.end() - match.start(), lines
-            ):
+            for location, length in self._split_by_line(start, end - start, lines):
                 rect = TextRange(self, location, length).bounds
                 if rect is None:
                     continue
@@ -415,5 +421,5 @@ class TextRangeMixin:
                     rect = self._shrink_to_font_size(rect, font_size)
                 rects.append(rect)
             if rects:
-                words.append((match.group(), rects))
+                words.append((word, rects))
         return words

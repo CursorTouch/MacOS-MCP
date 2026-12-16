@@ -259,6 +259,37 @@ class TestWordBoundingBoxes:
         control = self._setup(mocker, "the lazy dog.")
         assert [word for word, _ in control.WordBoundingBoxes()][-1] == "dog."
 
+    @pytest.mark.parametrize(
+        ("text", "lines", "expected"),
+        [
+            ("😀 save", [(0, 7)], [(0, 2), (3, 4)]),
+            ("😀\nsave", [(0, 3), (3, 4)], [(0, 2), (3, 4)]),
+            ("😀x", [(0, 2), (2, 1)], [(0, 2), (2, 1)]),
+            ("a😀😀 b", [(0, 7)], [(0, 5), (6, 1)]),
+        ],
+    )
+    def test_word_boxes_utf16(self, mocker, text, lines, expected):
+        """Word ranges use UTF-16 offsets even across line breaks and soft wraps."""
+        control = FakeControl()
+        mocker.patch(
+            "macos_mcp.ax.text.GetParameterizedAttributeNames",
+            return_value=[Attribute.BoundsForRange],
+        )
+        mocker.patch("macos_mcp.ax.text.GetAttribute", return_value=sum(n for _, n in lines))
+        mocker.patch("macos_mcp.ax.text.GetParameterizedAttribute", side_effect=lines)
+        mocker.patch.object(TextRange, "text", property(lambda self: text))
+        requested = []
+
+        def bounds(self):
+            requested.append((self.location, self.length))
+            return Rect(0, 0, 10, 10)
+
+        mocker.patch.object(TextRange, "bounds", property(bounds))
+        words = control.WordBoundingBoxes(False)
+
+        assert requested == expected
+        assert [word for word, _ in words] == text.split()
+
     def test_none_when_bounds_for_range_is_not_advertised(self, mocker):
         """Chrome's omnibox answers the call with Rect(0,900,0,900); handing
         back a zero-area box whose centre is a real screen coordinate would
