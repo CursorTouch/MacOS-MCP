@@ -61,9 +61,12 @@ class _Scan:
 
 class Tree:
     _executor = ThreadPoolExecutor()
-    # Latest traversal task per bundle id, so a snapshot does not queue more
-    # work behind a worker that is still stuck on the same app.
-    _in_flight: dict[str, Future] = {}
+    # Latest traversal worker per bundle id, with the cancel event it runs
+    # under. A snapshot joins a worker another snapshot already started instead
+    # of scanning the same app twice, and skips one that has been given up on.
+    _in_flight: dict[str, tuple[Future, threading.Event]] = {}
+    # Makes "look for a worker, else start one, and record it" a single step.
+    _lock = threading.Lock()
     # Carries the snapshot's cancel event to tree_traversal on the worker thread.
     _local = threading.local()
 
@@ -261,25 +264,37 @@ class Tree:
         cancel = threading.Event()
         deadline = time.monotonic() + TRAVERSAL_DEADLINE_SECONDS
 
-        def _submit(scan: _Scan) -> Future:
-            future = executor.submit(self._get_nodes_pooled, scan, cancel)
-            self._in_flight[scan.bundle_id] = future
-            return future
+        future_cancel: dict[Future, threading.Event] = {}
+
+        def _acquire(scan: _Scan) -> tuple[Future, threading.Event] | None:
+            """The worker for this app, or None when it should be skipped.
+
+            A worker that is still running is joined, so overlapping snapshots
+            share one scan. One that a snapshot has already given up on (past
+            its deadline) is stuck; it cannot be killed, so the app is skipped
+            rather than queueing more work behind it, which would eventually
+            exhaust the shared pool.
+            """
+            with self._lock:
+                entry = self._in_flight.get(scan.bundle_id)
+                if entry is not None and not entry[0].done():
+                    return None if getattr(entry[0], "abandoned", False) else entry
+                future = executor.submit(self._get_nodes_pooled, scan, cancel)
+                self._in_flight[scan.bundle_id] = (future, cancel)
+                return future, cancel
 
         future_to_bundle_id: dict = {}
         for scan in scans.values():
-            # A worker still stuck in an earlier snapshot's walk of this app
-            # cannot be killed. Skip the app rather than queue more work behind
-            # it, which would eventually exhaust the shared pool.
-            previous = self._in_flight.get(scan.bundle_id)
-            if previous is not None and not previous.done():
+            acquired = _acquire(scan)
+            if acquired is None:
                 logger.warning(
                     "Skipping %s: its previous accessibility traversal is still running",
                     scan.bundle_id,
                 )
                 skipped.append(scan.bundle_id)
                 continue
-            future_to_bundle_id[_submit(scan)] = scan.bundle_id
+            future, future_cancel[future] = acquired
+            future_to_bundle_id[future] = scan.bundle_id
 
         while future_to_bundle_id:
             done, _ = wait(
@@ -290,7 +305,11 @@ class Tree:
             if not done:
                 # Workers stop at their next loop iteration once cancel is
                 # set; one blocked inside a single AX call finishes on its own.
-                cancel.set()
+                for pending in future_to_bundle_id:
+                    # Mark it so later snapshots skip this app, and so a snapshot
+                    # sharing the worker discards its now-partial result.
+                    pending.abandoned = True
+                    future_cancel[pending].set()
                 logger.warning(
                     "Accessibility traversal exceeded %.1fs; returning partial results "
                     "without: %s",
@@ -301,6 +320,11 @@ class Tree:
                 break
             for future in done:
                 bundle_id = future_to_bundle_id.pop(future)
+                if getattr(future, "abandoned", False):
+                    # Another snapshot's deadline cancelled this worker, so what
+                    # it returned is incomplete.
+                    skipped.append(bundle_id)
+                    continue
                 try:
                     result = future.result()
                     if result:
@@ -317,7 +341,12 @@ class Tree:
                         e,
                     )
                     if retry_counts[bundle_id] < THREAD_MAX_RETRIES:
-                        future_to_bundle_id[_submit(scans[bundle_id])] = bundle_id
+                        acquired = _acquire(scans[bundle_id])
+                        if acquired is None:
+                            skipped.append(bundle_id)
+                        else:
+                            retry, future_cancel[retry] = acquired
+                            future_to_bundle_id[retry] = bundle_id
                     else:
                         logger.error(
                             "Task failed for bundle %s after %d retries. Exact error: %s",
