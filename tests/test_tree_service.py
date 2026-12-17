@@ -487,3 +487,99 @@ class TestTreeIntegration:
         output = state.interactive_elements_to_string()
         assert "Button" in output
         assert "TextField" in output
+
+
+@pytest.mark.unit
+class TestTreeTraversalStalls:
+    """A stalled or cyclic app must not hold the whole snapshot."""
+
+    def test_self_referencing_element_is_visited_once(self, mocker):
+        """A locked Notification Center reports an application as its own child."""
+        calls = []
+
+        def early(element):
+            calls.append(element)
+            if len(calls) > 50:
+                raise AssertionError("traversal did not stop on a cycle")
+            return {"role": "AXGroup", "rect": None, "children": [element], "hidden": False}
+
+        mocker.patch("macos_mcp.tree.service.ax.GetEarlyTraversalBatch", side_effect=early)
+        root = MagicMock()
+        root.Element = "app-element"
+
+        Tree().tree_traversal(root, "App", [], [], [])
+
+        assert calls == ["app-element"]
+
+    def test_stalled_app_is_dropped_at_the_deadline(self, mocker):
+        import threading
+        from macos_mcp.tree import service
+
+        mocker.patch.object(service, "TRAVERSAL_DEADLINE_SECONDS", 0.3)
+        release = threading.Event()
+
+        def fake_get_nodes(self, bundle_id, *args):
+            if bundle_id == "slow":
+                release.wait(5)
+                return [], [], []
+            return [bundle_id], [], []
+
+        mocker.patch.object(Tree, "get_nodes", fake_get_nodes)
+        mocker.patch.object(Tree, "_in_flight", {})
+        try:
+            interactive, _, _ = Tree().get_window_wise_nodes(["fast", "slow"])
+        finally:
+            release.set()
+
+        assert interactive == ["fast"]
+
+    def test_app_with_a_stuck_worker_is_skipped_next_time(self, mocker):
+        import threading
+        from macos_mcp.tree import service
+
+        mocker.patch.object(service, "TRAVERSAL_DEADLINE_SECONDS", 0.2)
+        release = threading.Event()
+        started = []
+
+        def fake_get_nodes(self, bundle_id, *args):
+            started.append(bundle_id)
+            if bundle_id == "slow":
+                release.wait(5)
+            return [bundle_id], [], []
+
+        mocker.patch.object(Tree, "get_nodes", fake_get_nodes)
+        mocker.patch.object(Tree, "_in_flight", {})
+        tree = Tree()
+        try:
+            tree.get_window_wise_nodes(["slow"])
+            interactive, _, _ = tree.get_window_wise_nodes(["fast", "slow"])
+        finally:
+            release.set()
+
+        assert interactive == ["fast"]
+        assert started.count("slow") == 1
+
+    def test_skipped_apps_are_reported_on_the_tree_state(self, mocker):
+        import threading
+        from macos_mcp.tree import service
+
+        mocker.patch.object(service, "TRAVERSAL_DEADLINE_SECONDS", 0.2)
+        release = threading.Event()
+
+        def fake_get_nodes(self, bundle_id, *args):
+            if bundle_id == "slow":
+                release.wait(5)
+            return [], [], []
+
+        mocker.patch.object(Tree, "get_nodes", fake_get_nodes)
+        mocker.patch.object(Tree, "_in_flight", {})
+        skipped = []
+        try:
+            Tree().get_window_wise_nodes(["fast", "slow"], skipped=skipped)
+        finally:
+            release.set()
+
+        assert skipped == ["slow"]
+        state = TreeState(skipped_apps=skipped)
+        assert "slow" in state.skipped_apps_to_string()
+        assert TreeState().skipped_apps_to_string() == ""
