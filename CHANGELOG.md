@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
+### Fixed
+- `Snapshot` no longer hangs when an application's accessibility tree never ends. With the session locked, Notification Center reports an `AXApplication` whose children include the application itself; `tree_traversal` kept no record of what it had visited, so it walked that loop forever and the snapshot timed out while every other tool kept working. The traversal now keeps a set of the elements it has seen (AX elements hash and compare by `CFHash`/`CFEqual`) and skips repeats. Verified by the reporter on a locked Mac mini: the walk finishes in about 42 ms where it previously never did
+- `Snapshot` has an overall traversal deadline, `TRAVERSAL_DEADLINE_SECONDS` (8 s). The per-call AX messaging timeout bounds one call, not a whole walk, so any app that keeps answering without finishing held the entire snapshot. Apps still running at the deadline are dropped, the rest are returned, and the Snapshot text names the apps left out. A worker blocked inside one AX call cannot be interrupted, so an app whose worker was given up on is skipped by later snapshots instead of queueing more work behind it, which would have exhausted the shared thread pool. Overlapping snapshots join a running worker rather than scanning the same app twice, and starting a worker is one atomic step under a lock. Thanks to @git-ksk (#72, #77)
+- `Snapshot(use_vision=True)` no longer fails with `y1 must be greater than or equal to y0` when a menu-bar manager such as Ice or Bartender parks hidden status items far off-screen. Annotation mapped the two corners of such a box through different displays, which could invert the rectangle once an external display sat above the built-in one. Elements whose centre is on no display, or on a display missing from the captured image, are skipped; the rest map both corners through one display and are clamped to the image. Thanks to @woodsrong (#73)
+- Word targets stay aligned after emoji. Python counts code points where macOS Accessibility counts UTF-16 code units, so in `😀 save` the box for `save` started on the space and missed the last letter, drifting further with each emoji. Word offsets are now converted to UTF-16 units and the line table is built from the document length Accessibility reports. Thanks to @HeyImBG (#76)
+- The screenshot-fallback regression test calls the function behind the `FunctionTool` wrapper, which FastMCP 2.14.4 does not make callable. Thanks to @git-ksk (#75)
+
 ## [0.4.7] - 2026-11-01
 
 ### Fixed
