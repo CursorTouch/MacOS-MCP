@@ -722,7 +722,14 @@ class Tree:
             current_element = children[0] if children else None
             found_static_text_value = None
 
+            visited: set = set()
+            cancel = getattr(self._local, "cancel", None)
             while current_element:
+                if cancel is not None and cancel.is_set():
+                    break
+                if current_element in visited:
+                    break
+                visited.add(current_element)
                 # Optimization: Single IPC call for Role, Value, and Children to continue traversal
                 batch = ax.GetMultipleAttributeValues(
                     current_element,
