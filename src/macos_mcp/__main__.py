@@ -263,6 +263,9 @@ async def state_tool(use_vision: bool = False, ctx: Context = None):
     {scrollable_elements or "No scrollable elements found."}
     """)
 
+    if skipped_note := desktop_state.tree_state.skipped_apps_to_string():
+        snapshot += f"\n{skipped_note}\n"
+
     if use_vision and not desktop_state.screenshot:
         # Screen capture fails transiently (display sleep/lock, monitor hot-plug).
         # Say so rather than returning a text-only snapshot that looks complete.

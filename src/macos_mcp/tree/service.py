@@ -14,7 +14,9 @@ from macos_mcp.tree.views import (
     TextElementNode,
     BoundingBox,
 )
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from macos_mcp.desktop.config import BROWSER_BUNDLE_IDS, SYSTEM_UI_BUNDLE_IDS
@@ -26,6 +28,13 @@ import objc
 logger = logging.getLogger(__name__)
 
 THREAD_MAX_RETRIES = 3
+
+# Wall-clock budget for one snapshot's accessibility traversal. The per-app AX
+# messaging timeout bounds a single call, not a whole walk, so an app that
+# keeps answering (or whose tree never ends) would otherwise hold the entire
+# snapshot. Apps still running at the deadline are dropped and the rest are
+# returned.
+TRAVERSAL_DEADLINE_SECONDS = 8.0
 
 # Upper bound on word nodes emitted per text area. Each word costs an
 # AXBoundsForRange round-trip, so an uncapped document can cost more than the
@@ -52,6 +61,14 @@ class _Scan:
 
 class Tree:
     _executor = ThreadPoolExecutor()
+    # Latest traversal worker per bundle id, with the cancel event it runs
+    # under. A snapshot joins a worker another snapshot already started instead
+    # of scanning the same app twice, and skips one that has been given up on.
+    _in_flight: dict[str, tuple[Future, threading.Event]] = {}
+    # Makes "look for a worker, else start one, and record it" a single step.
+    _lock = threading.Lock()
+    # Carries the snapshot's cancel event to tree_traversal on the worker thread.
+    _local = threading.local()
 
     def on_focus_changed(self, element, notification: str, pid: int) -> None:
         """
@@ -181,6 +198,7 @@ class Tree:
             and bundle_id not in bundle_ids
         ]
 
+        skipped_apps: list[str] = []
         interactive_nodes, scrollable_nodes, dom_informative_nodes = (
             self.get_window_wise_nodes(
                 bundle_ids=bundle_ids,
@@ -188,6 +206,7 @@ class Tree:
                 desktop_only_bundle_ids=desktop_only_bundle_ids,
                 extras_only_bundle_ids=extras_only_bundle_ids,
                 dialog_only_bundle_ids=dialog_only_bundle_ids,
+                skipped=skipped_apps,
             )
         )
 
@@ -196,6 +215,7 @@ class Tree:
             interactive_nodes=interactive_nodes,
             scrollable_nodes=scrollable_nodes,
             dom_informative_nodes=dom_informative_nodes,
+            skipped_apps=skipped_apps,
         )
 
     def get_window_wise_nodes(
@@ -205,7 +225,15 @@ class Tree:
         desktop_only_bundle_ids: list[str] | None = None,
         extras_only_bundle_ids: list[str] | None = None,
         dialog_only_bundle_ids: list[str] | None = None,
+        skipped: list[str] | None = None,
     ) -> tuple[list[TreeElementNode], list[ScrollElementNode], list[TextElementNode]]:
+        """Scan the given apps in parallel.
+
+        Bundle ids of apps left out of the result (traversal past the deadline,
+        or an earlier worker still stuck on that app) are appended to
+        ``skipped`` when it is given.
+        """
+        skipped = skipped if skipped is not None else []
         interactive_nodes: list[TreeElementNode] = []
         scrollable_nodes: list[ScrollElementNode] = []
         dom_informative_nodes: list[TextElementNode] = []
@@ -233,14 +261,70 @@ class Tree:
 
         executor = self._executor
         retry_counts: dict[str, int] = {bundle_id: 0 for bundle_id in scans}
+        cancel = threading.Event()
+        deadline = time.monotonic() + TRAVERSAL_DEADLINE_SECONDS
+
+        future_cancel: dict[Future, threading.Event] = {}
+
+        def _acquire(scan: _Scan) -> tuple[Future, threading.Event] | None:
+            """The worker for this app, or None when it should be skipped.
+
+            A worker that is still running is joined, so overlapping snapshots
+            share one scan. One that a snapshot has already given up on (past
+            its deadline) is stuck; it cannot be killed, so the app is skipped
+            rather than queueing more work behind it, which would eventually
+            exhaust the shared pool.
+            """
+            with self._lock:
+                entry = self._in_flight.get(scan.bundle_id)
+                if entry is not None and not entry[0].done():
+                    return None if getattr(entry[0], "abandoned", False) else entry
+                future = executor.submit(self._get_nodes_pooled, scan, cancel)
+                self._in_flight[scan.bundle_id] = (future, cancel)
+                return future, cancel
+
         future_to_bundle_id: dict = {}
         for scan in scans.values():
-            future = executor.submit(self._get_nodes_pooled, scan)
+            acquired = _acquire(scan)
+            if acquired is None:
+                logger.warning(
+                    "Skipping %s: its previous accessibility traversal is still running",
+                    scan.bundle_id,
+                )
+                skipped.append(scan.bundle_id)
+                continue
+            future, future_cancel[future] = acquired
             future_to_bundle_id[future] = scan.bundle_id
 
         while future_to_bundle_id:
-            for future in as_completed(list(future_to_bundle_id)):
+            done, _ = wait(
+                list(future_to_bundle_id),
+                timeout=max(deadline - time.monotonic(), 0),
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                # Workers stop at their next loop iteration once cancel is
+                # set; one blocked inside a single AX call finishes on its own.
+                for pending in future_to_bundle_id:
+                    # Mark it so later snapshots skip this app, and so a snapshot
+                    # sharing the worker discards its now-partial result.
+                    pending.abandoned = True
+                    future_cancel[pending].set()
+                logger.warning(
+                    "Accessibility traversal exceeded %.1fs; returning partial results "
+                    "without: %s",
+                    TRAVERSAL_DEADLINE_SECONDS,
+                    ", ".join(future_to_bundle_id.values()),
+                )
+                skipped.extend(future_to_bundle_id.values())
+                break
+            for future in done:
                 bundle_id = future_to_bundle_id.pop(future)
+                if getattr(future, "abandoned", False):
+                    # Another snapshot's deadline cancelled this worker, so what
+                    # it returned is incomplete.
+                    skipped.append(bundle_id)
+                    continue
                 try:
                     result = future.result()
                     if result:
@@ -257,8 +341,12 @@ class Tree:
                         e,
                     )
                     if retry_counts[bundle_id] < THREAD_MAX_RETRIES:
-                        new_future = executor.submit(self._get_nodes_pooled, scans[bundle_id])
-                        future_to_bundle_id[new_future] = bundle_id
+                        acquired = _acquire(scans[bundle_id])
+                        if acquired is None:
+                            skipped.append(bundle_id)
+                        else:
+                            retry, future_cancel[retry] = acquired
+                            future_to_bundle_id[retry] = bundle_id
                     else:
                         logger.error(
                             "Task failed for bundle %s after %d retries. Exact error: %s",
@@ -270,7 +358,7 @@ class Tree:
         return interactive_nodes, scrollable_nodes, dom_informative_nodes
 
     def _get_nodes_pooled(
-        self, scan: _Scan
+        self, scan: _Scan, cancel: threading.Event
     ) -> tuple[list[TreeElementNode], list[ScrollElementNode], list[TextElementNode]]:
         """Run get_nodes inside an autorelease pool on the worker thread.
 
@@ -279,15 +367,22 @@ class Tree:
         thread, so without draining a pool per task the autoreleased
         Objective-C objects created during AX traversal accumulate for the
         lifetime of these long-lived worker threads (a steady memory leak).
+
+        cancel reaches tree_traversal through a thread-local, so the walk can
+        stop once the snapshot's deadline has passed.
         """
-        with objc.autorelease_pool():
-            return self.get_nodes(
-                scan.bundle_id,
-                scan.is_browser,
-                scan.desktop_only,
-                scan.extras_only,
-                scan.dialog_only,
-            )
+        self._local.cancel = cancel
+        try:
+            with objc.autorelease_pool():
+                return self.get_nodes(
+                    scan.bundle_id,
+                    scan.is_browser,
+                    scan.desktop_only,
+                    scan.extras_only,
+                    scan.dialog_only,
+                )
+        finally:
+            self._local.cancel = None
 
     def _traverse_windows(
         self,
@@ -675,9 +770,20 @@ class Tree:
         # pattern worth descending into; a collapsed wrapper inside another
         # collapsed wrapper is far more likely to be genuinely hidden.
         stack = deque([(root_control.Element, is_browser, True)])
+        # AX elements hash and compare by CFHash/CFEqual, so two references to
+        # the same element collapse to one entry. A locked session makes
+        # Notification Center report an AXApplication whose children include
+        # the application itself; without this the walk never ends.
+        visited: set = set()
+        cancel = getattr(self._local, "cancel", None)
 
         while stack:
+            if cancel is not None and cancel.is_set():
+                return
             element, current_is_browser, parent_box_ok = stack.pop()
+            if element in visited:
+                continue
+            visited.add(element)
 
             # --- Phase 1: minimal batch for all elements ---
             early = ax.GetEarlyTraversalBatch(element)

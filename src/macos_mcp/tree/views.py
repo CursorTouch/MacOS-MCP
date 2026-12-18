@@ -18,6 +18,16 @@ class TreeState:
     interactive_nodes: list["TreeElementNode"] | None = field(default_factory=list)
     scrollable_nodes: list["ScrollElementNode"] | None = field(default_factory=list)
     dom_informative_nodes: list["TextElementNode"] | None = field(default_factory=list)
+    # Bundle ids of apps left out because their traversal stalled.
+    skipped_apps: list[str] = field(default_factory=list)
+
+    def skipped_apps_to_string(self) -> str:
+        if not self.skipped_apps:
+            return ""
+        return (
+            "Note: these apps did not respond in time and are missing from the lists "
+            f"above: {', '.join(self.skipped_apps)}. Call Snapshot again to retry."
+        )
 
     def interactive_elements_to_string(self) -> str:
         parts = []
