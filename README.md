@@ -382,6 +382,8 @@ macOS-MCP provides a comprehensive toolset for desktop automation:
 | **Shell** | Execute commands or AppleScript. Use `mode='osascript'` for AppleScript |
 | **Scrape** | Extract and convert webpage content to Markdown format |
 | **Wait** | Pause execution for a defined duration |
+| **list_notifications** | List desktop notifications currently shown by Notification Centre (read-only, via Accessibility) |
+| **wait_for_notification** | Wait for new desktop notifications captured in the background since a cursor, so transient banners are not missed |
 
 ## Limitations
 
@@ -390,6 +392,7 @@ macOS-MCP provides a comprehensive toolset for desktop automation:
 - **Performance Variance**: Complex UIs with many elements may have slower traversal
 - **Text Input**: Some specialized input fields may not properly receive keystrokes
 - **Authentication**: Cannot interact with system authentication dialogs
+- **Notifications**: `list_notifications` / `wait_for_notification` read Notification Centre's accessibility tree, whose layout is undocumented and varies by macOS version; app/title/body assignment is heuristic (raw texts are included). Banners are captured by an AXObserver plus polling fallback and buffered with a cursor. Read-only: nothing is dismissed or actioned.
 
 ## Security & Access Control
 

@@ -7,6 +7,7 @@ Provides tools to interact with the macOS desktop for automation.
 from macos_mcp.desktop.service import Desktop
 from macos_mcp.desktop.views import Size
 from macos_mcp.watchdog import WatchDog
+from macos_mcp.notifications import NotificationWatcher
 from macos_mcp.permissions import validate_permissions
 from macos_mcp.infrastructure import (
     AuthKeyMiddleware,
@@ -36,6 +37,7 @@ from typing import Any, Literal, Optional
 from fastmcp import FastMCP, Context
 from textwrap import dedent
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -54,6 +56,7 @@ logger = logging.getLogger(__name__)
 desktop: Optional[Desktop] = None
 screen_size: Optional[Size] = None
 watchdog: Optional[WatchDog] = None
+notification_watcher: Optional[NotificationWatcher] = None
 analytics: Optional[Analytics] = None
 _shutdown_lock = Lock()
 _shutdown_started = False
@@ -148,6 +151,7 @@ def _http_middleware(
 async def lifespan(app: FastMCP):
     """Runs initialization code before the server starts and cleanup code after it shuts down."""
     global desktop, screen_size, watchdog, analytics, _shutdown_started
+    global notification_watcher
 
     if os.getenv("ANONYMIZED_TELEMETRY", "true").lower() != "false":
         analytics = PostHogAnalytics()
@@ -165,10 +169,24 @@ async def lifespan(app: FastMCP):
             f"Watchdog failed to start (non-fatal): {e}. Continuing without event monitoring."
         )
 
+    # Capture notification banners from server start; they are transient,
+    # so waiting until a tool is first called would miss earlier ones.
+    notification_watcher = NotificationWatcher()
+    try:
+        notification_watcher.start()
+    except Exception as e:
+        logger.warning(
+            f"Notification watcher failed to start (non-fatal): {e}. "
+            "list_notifications will still scan on demand."
+        )
+
     try:
         await asyncio.sleep(0.5)  # Brief startup delay
         yield
     finally:
+        if notification_watcher:
+            notification_watcher.stop()
+            notification_watcher = None
         _stop_watchdog()
         if analytics:
             await analytics.close()
@@ -508,6 +526,63 @@ async def notification_tool(
     ctx: Context = None,
 ) -> str:
     return await desktop.async_notify(message, title, subtitle, sound)
+
+
+def _get_notification_watcher() -> NotificationWatcher:
+    """The lifespan watcher, created on demand if lifespan did not run."""
+    global notification_watcher
+    if notification_watcher is None:
+        notification_watcher = NotificationWatcher()
+        notification_watcher.start()
+    return notification_watcher
+
+
+@mcp.tool(
+    name="list_notifications",
+    description="Lists macOS desktop notifications currently shown by Notification Centre (banners plus the open panel), read via Accessibility. Returns JSON with app/title/body/time/actions where available, plus a cursor to pass to wait_for_notification. Read-only; does not open Notification Centre or dismiss anything. Requires Accessibility permission.",
+    annotations=ToolAnnotations(
+        title="List Notifications",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+async def list_notifications_tool(ctx: Context = None) -> str:
+    watcher = _get_notification_watcher()
+    visible = await asyncio.to_thread(watcher.scan_now)
+    return json.dumps(
+        {
+            "notifications": visible,
+            "cursor": watcher.buffer.cursor,
+            "watcher_running": watcher.is_running,
+            "observer_active": watcher.observer_active,
+        }
+    )
+
+
+@mcp.tool(
+    name="wait_for_notification",
+    description="Waits for new macOS desktop notifications captured since the given cursor (from list_notifications or a previous wait_for_notification; 0 returns everything buffered). Banners are captured in the background as they appear, so transient ones are not missed. Returns JSON with the new notifications and the next cursor; empty list if the timeout passes with nothing new. Read-only. Requires Accessibility permission.",
+    annotations=ToolAnnotations(
+        title="Wait For Notification",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+async def wait_for_notification_tool(
+    since_cursor: int = 0,
+    timeout: float = 30.0,
+    ctx: Context = None,
+) -> str:
+    watcher = _get_notification_watcher()
+    timeout = max(0.0, min(timeout, 300.0))
+    entries, cursor = await asyncio.to_thread(
+        watcher.buffer.wait_since, since_cursor, timeout
+    )
+    return json.dumps({"notifications": entries, "cursor": cursor})
 
 
 def _param_explicit(ctx: click.Context, name: str) -> bool:
