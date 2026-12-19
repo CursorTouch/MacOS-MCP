@@ -23,6 +23,8 @@ from macos_mcp.infrastructure import (
     MacOSMCPConfig,
     discover_config_path,
     load_config,
+    parse_enabled_tools,
+    resolve_tool_removals,
     write_config,
     OAuthStore,
     build_oauth_routes,
@@ -193,6 +195,26 @@ async def lifespan(app: FastMCP):
 
 
 mcp = FastMCP(name="macos-mcp", instructions=instructions, lifespan=lifespan)
+
+# Every tool registered below, in registration order. Used to validate
+# MACOS_MCP_ENABLED_TOOLS / tools.enabled and to remove non-allowlisted
+# tools at startup; a test keeps this in sync with the @mcp.tool names.
+ALL_TOOL_NAMES = (
+    "App",
+    "Shell",
+    "Snapshot",
+    "Click",
+    "Type",
+    "Scroll",
+    "Move",
+    "Shortcut",
+    "Wait",
+    "Scrape",
+    "Desktop",
+    "Notification",
+    "list_notifications",
+    "wait_for_notification",
+)
 
 
 @mcp.tool(
@@ -700,7 +722,17 @@ def main(ctx):
     type=str,
     show_default=False,
 )
-def serve(ctx, transport, host, port, debug, config, auth_key, allow_insecure_remote, ip_allowlist, ssl_certfile, ssl_keyfile, oauth_client_id, oauth_client_secret):
+@click.option(
+    "--enabled-tools",
+    help="Comma-separated allowlist of tool names to register (e.g. 'list_notifications,wait_for_notification'). "
+    "All other tools are removed. Can also be set via MACOS_MCP_ENABLED_TOOLS or tools.enabled in the config file. "
+    "Unset enables every tool.",
+    default=None,
+    envvar="MACOS_MCP_ENABLED_TOOLS",
+    type=str,
+    show_default=False,
+)
+def serve(ctx, transport, host, port, debug, config, auth_key, allow_insecure_remote, ip_allowlist, ssl_certfile, ssl_keyfile, oauth_client_id, oauth_client_secret, enabled_tools):
     # Validate required permissions before starting server
     validate_permissions()
 
@@ -780,12 +812,29 @@ def serve(ctx, transport, host, port, debug, config, auth_key, allow_insecure_re
             mcp.custom_route(path, methods=methods)(handler)
         oauth_validator = lambda tok: validate_oauth_token(oauth_store, tok)  # noqa: E731
 
-    for tool_name in cfg.tools.exclude:
+    # Tool allowlist: CLI flag / MACOS_MCP_ENABLED_TOOLS wins over the
+    # config file's tools.enabled. Unset registers every tool.
+    try:
+        enabled = (
+            parse_enabled_tools(enabled_tools)
+            if _param_explicit(ctx, "enabled_tools")
+            else cfg.tools.enabled
+        )
+        removals, unknown_excluded = resolve_tool_removals(
+            ALL_TOOL_NAMES, enabled, cfg.tools.exclude
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    for tool_name in unknown_excluded:
+        logger.warning(f"Could not exclude tool '{tool_name}' — not found")
+    for tool_name in removals:
         try:
             mcp.remove_tool(tool_name)
-            logger.debug(f"Excluded tool: {tool_name}")
+            logger.debug(f"Removed tool: {tool_name}")
         except Exception:
-            logger.warning(f"Could not exclude tool '{tool_name}' — not found")
+            logger.warning(f"Could not remove tool '{tool_name}' — not found")
+    if enabled is not None:
+        logger.info(f"Tool allowlist active; enabled tools: {', '.join(enabled)}")
 
     previous_sigint_handler = None
 

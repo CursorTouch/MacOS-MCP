@@ -505,9 +505,21 @@ oauth_client_secret = "my-secret"
 
 [tools]
 exclude = ["Shell", "Scrape"]   # disable specific tools
+# enabled = ["list_notifications", "wait_for_notification"]   # allowlist: register ONLY these tools
 ```
 
-Available tool names: `App`, `Shell`, `Snapshot`, `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `Scrape`, `Notification`
+Available tool names: `App`, `Shell`, `Snapshot`, `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `Scrape`, `Desktop`, `Notification`, `list_notifications`, `wait_for_notification`
+
+`tools.enabled` is an allowlist: when set, only the named tools are registered and every other tool is removed at startup. Unknown names are a startup error. It combines with `exclude` (a tool in both is an error). For remote exposure this is safer than excluding tools one by one — new tools added in future versions stay off until you allow them. The same allowlist can be set with `--enabled-tools` or the `MACOS_MCP_ENABLED_TOOLS` environment variable, which override the config file.
+
+**Notifications-only remote server** — read desktop notifications without exposing computer-use tools:
+
+```shell
+MACOS_MCP_ENABLED_TOOLS=list_notifications,wait_for_notification \
+  uv run macos-mcp serve --transport streamable-http --host 127.0.0.1 --port 8000 --auth-key <key>
+```
+
+Clients connect to `http://127.0.0.1:8000/mcp` with header `Authorization: Bearer <key>`. To reach it from another machine, put it behind a TLS-terminating tunnel or reverse proxy (e.g. Tailscale) rather than binding a public interface directly.
 
 Place your cert and key files in the same directory:
 
@@ -541,6 +553,7 @@ All variables are optional. Set them via the `env` key in `claude_desktop_config
 | `MACOS_MCP_IP_ALLOWLIST` | _(none)_ | Comma-separated list of allowed client IPs or CIDR ranges. Alternative to `--ip-allowlist` CLI flag. |
 | `MACOS_MCP_SSL_CERTFILE` | _(none)_ | Path to TLS certificate file (.pem). Must be provided with `MACOS_MCP_SSL_KEYFILE`. |
 | `MACOS_MCP_SSL_KEYFILE` | _(none)_ | Path to TLS private key file (.pem). Must be provided with `MACOS_MCP_SSL_CERTFILE`. |
+| `MACOS_MCP_ENABLED_TOOLS` | _(none)_ | Comma-separated allowlist of tool names to register; all other tools are removed. Unset enables every tool. Alternative to `--enabled-tools` / `tools.enabled`. |
 
 **Example `claude_desktop_config.json` (remote with auth + TLS):**
 ```json
