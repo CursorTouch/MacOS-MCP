@@ -165,10 +165,33 @@ def test_buffer_assigns_seq_and_cursor():
 def test_buffer_dedupes_within_window_then_allows_repeat():
     buf = NotificationBuffer(dedupe_window=600)
     assert len(buf.add([note("same")], now=1000.0)) == 1
-    # Same banner re-scanned, time label changed: still one entry.
+    # Same banner re-scanned, time label changed: still one entry. The
+    # re-sighting refreshes the window, so a notification that stays
+    # visible in the panel is never re-recorded.
     assert buf.add([note("same", time="5m ago")], now=1100.0) == []
-    # A genuine repeat after the window is recorded again.
-    assert len(buf.add([note("same")], now=1000.0 + 601)) == 1
+    assert buf.add([note("same", time="9m ago")], now=1601.0) == []
+    # A genuine repeat after the window since it was last seen records again.
+    assert len(buf.add([note("same")], now=1601.0 + 601)) == 1
+
+
+def test_buffer_seed_marks_seen_without_recording():
+    buf = NotificationBuffer(dedupe_window=600)
+    assert buf.seed([note("old one"), note("old two")], now=1000.0) == 2
+    # No entries, cursor untouched: wait/since see nothing.
+    assert buf.cursor == 0
+    assert buf.since(0) == ([], 0)
+    assert buf.wait_since(0, timeout=0) == ([], 0)
+    # The seeded backlog re-scanned later is not recorded, even once the
+    # original seeding would have aged out of the dedupe window (each
+    # re-sighting refreshes it).
+    assert buf.add([note("old one")], now=1100.0) == []
+    assert buf.add([note("old one")], now=1699.0) == []
+    assert buf.cursor == 0
+    # A genuinely new notification records normally, and an identical
+    # repeat of a seeded one records after the window since last seen.
+    added = buf.add([note("fresh")], now=1699.0)
+    assert [e["seq"] for e in added] == [1]
+    assert len(buf.add([note("old two")], now=1000.0 + 601)) == 1
 
 
 def test_buffer_is_bounded():
@@ -207,12 +230,26 @@ def test_wait_since_wakes_on_add():
 # -- watcher (fake scan, no macOS) -------------------------------------------
 
 
-def test_watcher_scan_now_ingests_and_dedupes():
-    watcher = NotificationWatcher(scan=lambda: [note("hello")])
-    assert watcher.scan_now()[0]["title"] == "hello"
+def test_watcher_first_scan_seeds_backlog_but_still_lists_it():
+    visible = [note("backlog one"), note("backlog two")]
+    watcher = NotificationWatcher(scan=lambda: list(visible))
+    # Listing still shows everything currently visible...
+    assert [n["title"] for n in watcher.scan_now()] == [
+        "backlog one",
+        "backlog two",
+    ]
+    # ...but the backlog is history, not news: nothing is recorded.
+    assert watcher.buffer.cursor == 0
+    assert watcher.buffer.wait_since(0, timeout=0) == ([], 0)
+    # Re-scanning the same backlog records nothing either.
     watcher.scan_now()
-    entries, _ = watcher.buffer.since(0)
-    assert len(entries) == 1
+    assert watcher.buffer.since(0) == ([], 0)
+    # A notification arriving after seeding is recorded and returned.
+    visible.append(note("fresh"))
+    watcher.scan_now()
+    entries, cursor = watcher.buffer.since(0)
+    assert [e["title"] for e in entries] == ["fresh"]
+    assert cursor == 1
 
 
 def test_watcher_scan_failure_is_swallowed():
@@ -221,6 +258,68 @@ def test_watcher_scan_failure_is_swallowed():
 
     watcher = NotificationWatcher(scan=boom)
     assert watcher.scan_now() == []
+
+
+def test_watcher_start_seeds_backlog_then_wait_returns_only_new():
+    visible = [note(f"old {i}") for i in range(5)]
+    watcher = NotificationWatcher(scan=lambda: list(visible), poll_interval=0.05)
+    watcher.start()
+    try:
+        # Startup backlog must not flood the first wait.
+        assert watcher.buffer.wait_since(0, timeout=0.2) == ([], 0)
+        visible.append(note("just arrived"))
+        entries, cursor = watcher.buffer.wait_since(0, timeout=5)
+        assert [e["title"] for e in entries] == ["just arrived"]
+        assert cursor == 1
+        # Listing still shows the whole visible set, backlog included.
+        assert len(watcher.scan_now()) == 6
+    finally:
+        watcher.stop()
+
+
+def test_watcher_failed_seed_scan_retries_on_next_scan():
+    # No Accessibility permission at startup: the seed scan fails, so the
+    # first successful scan must seed rather than record the backlog.
+    state = {"fail": True}
+    visible = [note("backlog")]
+
+    def scan():
+        if state["fail"]:
+            raise RuntimeError("no AX permission")
+        return list(visible)
+
+    watcher = NotificationWatcher(scan=scan, poll_interval=0.05)
+    watcher.start()
+    try:
+        state["fail"] = False
+        # Polling now succeeds and seeds; backlog is not recorded.
+        deadline = time.monotonic() + 5
+        while watcher._needs_seed and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not watcher._needs_seed
+        assert watcher.buffer.since(0) == ([], 0)
+        visible.append(note("fresh"))
+        entries, _ = watcher.buffer.wait_since(0, timeout=5)
+        assert [e["title"] for e in entries] == ["fresh"]
+    finally:
+        watcher.stop()
+
+
+def test_watcher_restart_reseeds():
+    visible = [note("before")]
+    watcher = NotificationWatcher(scan=lambda: list(visible), poll_interval=0.05)
+    watcher.start()
+    watcher.stop()
+    # Arrived while stopped: history by restart time, not news.
+    visible.append(note("while stopped"))
+    watcher.start()
+    try:
+        assert watcher.buffer.wait_since(0, timeout=0.2) == ([], 0)
+        visible.append(note("after restart"))
+        entries, _ = watcher.buffer.wait_since(0, timeout=5)
+        assert [e["title"] for e in entries] == ["after restart"]
+    finally:
+        watcher.stop()
 
 
 def test_watcher_polling_captures_without_observer():

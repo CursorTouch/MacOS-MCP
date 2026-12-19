@@ -202,8 +202,10 @@ class NotificationBuffer:
     Each entry gets a monotonically increasing ``seq``; clients pass the
     last seq they saw as a cursor and get everything after it. Identical
     notifications re-seen within ``dedupe_window`` seconds (the same banner
-    scanned repeatedly, or sitting in the panel) are recorded once. A
-    genuinely repeated notification after that window is recorded again.
+    scanned repeatedly, or sitting in the panel) are recorded once; each
+    re-sighting refreshes the window, so a notification that stays visible
+    in the panel is never re-recorded. A genuinely repeated notification
+    arriving after the window since it was last seen is recorded again.
     """
 
     def __init__(self, maxlen: int = 200, dedupe_window: float = 600.0):
@@ -213,6 +215,34 @@ class NotificationBuffer:
         self._dedupe_window = dedupe_window
         self._condition = threading.Condition()
 
+    def _prune_seen(self, now: float) -> None:
+        """Drop dedupe memory older than the window (caller holds the lock)."""
+        cutoff = now - self._dedupe_window
+        self._seen = {k: t for k, t in self._seen.items() if t >= cutoff}
+
+    def seed(
+        self, notifications: list[dict], now: Optional[float] = None
+    ) -> int:
+        """Mark notifications already-seen without recording them.
+
+        Used for the Notification Centre backlog present at startup: those
+        are history, not news, so they must not become buffer entries or
+        advance the cursor. Seeding only populates the dedupe registry;
+        later scans of the same backlog are then ignored (and refresh the
+        dedupe window, so it cannot re-flood once the window passes).
+        Returns how many were newly seeded.
+        """
+        now = time.time() if now is None else now
+        seeded = 0
+        with self._condition:
+            self._prune_seen(now)
+            for notification in notifications:
+                key = notification_key(notification)
+                if key not in self._seen:
+                    seeded += 1
+                self._seen[key] = now
+        return seeded
+
     def add(
         self, notifications: list[dict], now: Optional[float] = None
     ) -> list[dict]:
@@ -220,12 +250,13 @@ class NotificationBuffer:
         now = time.time() if now is None else now
         added = []
         with self._condition:
-            # Prune dedupe memory so it cannot grow without bound.
-            cutoff = now - self._dedupe_window
-            self._seen = {k: t for k, t in self._seen.items() if t >= cutoff}
+            self._prune_seen(now)
             for notification in notifications:
                 key = notification_key(notification)
                 if key in self._seen:
+                    # Still visible: refresh so it is not re-recorded when
+                    # the original sighting ages out of the dedupe window.
+                    self._seen[key] = now
                     continue
                 self._seen[key] = now
                 self._seq += 1
@@ -368,6 +399,13 @@ class NotificationWatcher:
     poll scan runs alongside as a fallback (observer registration can fail,
     and the open panel changes without new windows); buffer dedupe makes
     the overlap harmless. ``scan`` is injectable for tests.
+
+    The first successful scan after each start only seeds the buffer's
+    dedupe registry: Notification Centre's existing backlog is history,
+    and recording it would make the first ``wait_for_notification`` return
+    days of old notifications as if they were new. Only notifications
+    arriving after that seed scan are recorded. ``list_notifications``
+    (via ``scan_now``) still returns everything currently visible.
     """
 
     def __init__(
@@ -385,6 +423,10 @@ class NotificationWatcher:
         self._app_observer = None
         self._observer_pid: Optional[int] = None
         self.observer_active = False
+        # Until the first successful scan seeds the backlog (see class
+        # docstring). Reset on stop so a restart re-seeds rather than
+        # flooding the buffer with everything that arrived meanwhile.
+        self._needs_seed = True
 
     @property
     def is_running(self) -> bool:
@@ -393,6 +435,15 @@ class NotificationWatcher:
     def start(self) -> None:
         if self._running.is_set():
             return
+        # Seed synchronously, before the observer/polling thread starts, so
+        # there is no window where a poll records the backlog as new. A
+        # banner arriving during the seed scan is either in that scan
+        # (seeded, i.e. treated as pre-existing) or picked up by the
+        # thread's first poll, which runs immediately; only a banner that
+        # appears and vanishes entirely within the seed scan is missed.
+        # If the seed scan fails (e.g. no Accessibility permission yet),
+        # _needs_seed stays set and the first successful scan seeds instead.
+        self.scan_now()
         self._running.set()
         self._thread = threading.Thread(
             target=self._run, name="NotificationWatcher", daemon=True
@@ -405,18 +456,29 @@ class NotificationWatcher:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
         self._thread = None
+        self._needs_seed = True
 
     def request_scan(self) -> None:
         self._scan_requested.set()
 
     def scan_now(self) -> list[dict]:
-        """Scan immediately, ingest into the buffer, return what's visible."""
+        """Scan immediately, ingest into the buffer, return what's visible.
+
+        The first successful scan after construction/start/stop seeds the
+        dedupe registry instead of recording (see class docstring); the
+        visible list is returned either way, so listing is unaffected.
+        """
         try:
             visible = self._scan()
         except Exception as exc:
             logger.debug(f"Notification scan failed: {exc}")
             return []
-        self.buffer.add(visible)
+        if self._needs_seed:
+            self._needs_seed = False
+            seeded = self.buffer.seed(visible)
+            logger.debug(f"Seeded {seeded} pre-existing notifications")
+        else:
+            self.buffer.add(visible)
         return visible
 
     # -- watcher thread ----------------------------------------------------
