@@ -28,6 +28,62 @@ class SecurityConfig:
 @dataclass
 class ToolsConfig:
     exclude: list[str] = field(default_factory=list)
+    # Allowlist: when set, only these tools are registered. None = all tools.
+    enabled: list[str] | None = None
+
+
+def parse_enabled_tools(raw: str | None) -> list[str] | None:
+    """Parse a comma-separated tool allowlist (MACOS_MCP_ENABLED_TOOLS).
+
+    Returns None when unset, so behaviour is unchanged. Raises ValueError
+    for a set-but-empty value, which would otherwise silently register
+    no tools at all.
+    """
+    if raw is None:
+        return None
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    if not names:
+        raise ValueError(
+            "MACOS_MCP_ENABLED_TOOLS is set but empty; "
+            "name at least one tool or unset it to enable all tools"
+        )
+    # Preserve order, drop duplicates.
+    return list(dict.fromkeys(names))
+
+
+def resolve_tool_removals(
+    registered: list[str] | tuple[str, ...],
+    enabled: list[str] | None,
+    exclude: list[str],
+) -> tuple[list[str], list[str]]:
+    """Work out which registered tools to remove.
+
+    Returns (removals, unknown_excluded). Unknown names in the allowlist
+    are a hard error — a typo there must not silently expose extra tools
+    or drop the ones the user asked for. Unknown excluded names keep the
+    historical warn-and-continue behaviour, so they are returned for the
+    caller to log.
+    """
+    registered_set = set(registered)
+    if enabled is not None:
+        unknown = [name for name in enabled if name not in registered_set]
+        if unknown:
+            raise ValueError(
+                f"Unknown tool(s) in enabled tools: {', '.join(unknown)}. "
+                f"Available tools: {', '.join(registered)}"
+            )
+        overlap = [name for name in exclude if name in set(enabled)]
+        if overlap:
+            raise ValueError(
+                f"Tool(s) both enabled and excluded: {', '.join(overlap)}"
+            )
+    unknown_excluded = [name for name in exclude if name not in registered_set]
+    removals = [
+        name
+        for name in registered
+        if name in set(exclude) or (enabled is not None and name not in set(enabled))
+    ]
+    return removals, unknown_excluded
 
 
 @dataclass
@@ -118,6 +174,14 @@ def load_config(path: Path | None) -> MacOSMCPConfig:
     tools = data.get("tools", {})
     if "exclude" in tools:
         cfg.tools.exclude = _list_of_strings(tools["exclude"], "tools.exclude")
+    if "enabled" in tools:
+        enabled = _list_of_strings(tools["enabled"], "tools.enabled")
+        if not enabled:
+            raise ValueError(
+                "tools.enabled is set but empty; "
+                "name at least one tool or remove it to enable all tools"
+            )
+        cfg.tools.enabled = list(dict.fromkeys(enabled))
 
     cfg.source_path = path
     return cfg
@@ -158,8 +222,14 @@ def write_config(cfg: MacOSMCPConfig, path: Path) -> None:
     if sec_lines:
         lines += ['[security]'] + sec_lines + ['']
 
-    if cfg.tools.exclude:
-        items = ', '.join(f'"{t}"' for t in cfg.tools.exclude)
-        lines += ['[tools]', f'exclude = [{items}]', '']
+    if cfg.tools.exclude or cfg.tools.enabled:
+        lines += ['[tools]']
+        if cfg.tools.enabled:
+            items = ', '.join(f'"{t}"' for t in cfg.tools.enabled)
+            lines.append(f'enabled = [{items}]')
+        if cfg.tools.exclude:
+            items = ', '.join(f'"{t}"' for t in cfg.tools.exclude)
+            lines.append(f'exclude = [{items}]')
+        lines.append('')
 
     path.write_text('\n'.join(lines), encoding='utf-8')

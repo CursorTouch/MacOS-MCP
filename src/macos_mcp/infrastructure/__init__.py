@@ -18,6 +18,8 @@ from macos_mcp.infrastructure.config import (
     CONFIG_FILE,
     discover_config_path,
     load_config,
+    parse_enabled_tools,
+    resolve_tool_removals,
     write_config,
 )
 from macos_mcp.infrastructure.oauth import OAuthStore, build_oauth_routes, validate_oauth_token
@@ -42,6 +44,8 @@ __all__ = [
     "CONFIG_FILE",
     "discover_config_path",
     "load_config",
+    "parse_enabled_tools",
+    "resolve_tool_removals",
     "write_config",
     "OAuthStore",
     "build_oauth_routes",

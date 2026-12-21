@@ -382,6 +382,8 @@ macOS-MCP provides a comprehensive toolset for desktop automation:
 | **Shell** | Execute commands or AppleScript. Use `mode='osascript'` for AppleScript |
 | **Scrape** | Extract and convert webpage content to Markdown format |
 | **Wait** | Pause execution for a defined duration |
+| **list_notifications** | List desktop notifications currently shown by Notification Centre (read-only, via Accessibility) |
+| **wait_for_notification** | Wait for new desktop notifications captured in the background since a cursor, so transient banners are not missed |
 
 ## Limitations
 
@@ -390,6 +392,7 @@ macOS-MCP provides a comprehensive toolset for desktop automation:
 - **Performance Variance**: Complex UIs with many elements may have slower traversal
 - **Text Input**: Some specialized input fields may not properly receive keystrokes
 - **Authentication**: Cannot interact with system authentication dialogs
+- **Notifications**: `list_notifications` / `wait_for_notification` read Notification Centre's accessibility tree, whose layout is undocumented and varies by macOS version; app/title/body assignment is heuristic (raw texts are included). Banners are captured by an AXObserver plus polling fallback and buffered with a cursor. Notifications already in Notification Centre at startup are seeded as seen, so `wait_for_notification` only reports ones arriving after the server starts (`list_notifications` still shows everything visible). Read-only: nothing is dismissed or actioned.
 
 ## Security & Access Control
 
@@ -502,9 +505,21 @@ oauth_client_secret = "my-secret"
 
 [tools]
 exclude = ["Shell", "Scrape"]   # disable specific tools
+# enabled = ["list_notifications", "wait_for_notification"]   # allowlist: register ONLY these tools
 ```
 
-Available tool names: `App`, `Shell`, `Snapshot`, `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `Scrape`, `Notification`
+Available tool names: `App`, `Shell`, `Snapshot`, `Click`, `Type`, `Scroll`, `Move`, `Shortcut`, `Wait`, `Scrape`, `Desktop`, `Notification`, `list_notifications`, `wait_for_notification`
+
+`tools.enabled` is an allowlist: when set, only the named tools are registered and every other tool is removed at startup. Unknown names are a startup error. It combines with `exclude` (a tool in both is an error). For remote exposure this is safer than excluding tools one by one — new tools added in future versions stay off until you allow them. The same allowlist can be set with `--enabled-tools` or the `MACOS_MCP_ENABLED_TOOLS` environment variable, which override the config file.
+
+**Notifications-only remote server** — read desktop notifications without exposing computer-use tools:
+
+```shell
+MACOS_MCP_ENABLED_TOOLS=list_notifications,wait_for_notification \
+  uv run macos-mcp serve --transport streamable-http --host 127.0.0.1 --port 8000 --auth-key <key>
+```
+
+Clients connect to `http://127.0.0.1:8000/mcp` with header `Authorization: Bearer <key>`. To reach it from another machine, put it behind a TLS-terminating tunnel or reverse proxy (e.g. Tailscale) rather than binding a public interface directly.
 
 Place your cert and key files in the same directory:
 
@@ -538,6 +553,7 @@ All variables are optional. Set them via the `env` key in `claude_desktop_config
 | `MACOS_MCP_IP_ALLOWLIST` | _(none)_ | Comma-separated list of allowed client IPs or CIDR ranges. Alternative to `--ip-allowlist` CLI flag. |
 | `MACOS_MCP_SSL_CERTFILE` | _(none)_ | Path to TLS certificate file (.pem). Must be provided with `MACOS_MCP_SSL_KEYFILE`. |
 | `MACOS_MCP_SSL_KEYFILE` | _(none)_ | Path to TLS private key file (.pem). Must be provided with `MACOS_MCP_SSL_CERTFILE`. |
+| `MACOS_MCP_ENABLED_TOOLS` | _(none)_ | Comma-separated allowlist of tool names to register; all other tools are removed. Unset enables every tool. Alternative to `--enabled-tools` / `tools.enabled`. |
 
 **Example `claude_desktop_config.json` (remote with auth + TLS):**
 ```json
