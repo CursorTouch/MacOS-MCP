@@ -3,6 +3,8 @@
 from macos_mcp.infrastructure.auth import AuthKeyMiddleware, OAuthOnlyMiddleware, is_loopback_host
 from macos_mcp.infrastructure.security import (
     IPAllowlistMiddleware,
+    LocalOriginGuardMiddleware,
+    LOOPBACK_ORIGIN_REGEX,
     parse_ip_allowlist,
     validate_url,
 )
@@ -25,6 +27,8 @@ __all__ = [
     "OAuthOnlyMiddleware",
     "is_loopback_host",
     "IPAllowlistMiddleware",
+    "LocalOriginGuardMiddleware",
+    "LOOPBACK_ORIGIN_REGEX",
     "parse_ip_allowlist",
     "validate_url",
     "Analytics",
