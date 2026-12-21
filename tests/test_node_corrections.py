@@ -145,7 +145,7 @@ class TestDesktopCorrection:
             calls["n"] += 1
             if calls["n"] >= depth:
                 return {ax.Attribute.Role: "AXStaticText", ax.Attribute.Value: value}
-            return {ax.Attribute.Role: "AXGroup", ax.Attribute.Children: ["<deeper>"]}
+            return {ax.Attribute.Role: "AXGroup", ax.Attribute.Children: [f"<deeper-{calls['n']}>"]}
 
         mocker.patch("macos_mcp.tree.service.ax.GetMultipleAttributeValues", side_effect=fake)
 
