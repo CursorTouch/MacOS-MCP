@@ -6,9 +6,12 @@ import ipaddress
 import socket
 from urllib.parse import urlparse
 
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from macos_mcp.infrastructure.auth import is_loopback_host
 
 
 def _is_private_target(ip: ipaddress._BaseAddress) -> bool:
@@ -122,3 +125,63 @@ class IPAllowlistMiddleware(BaseHTTPMiddleware):
             )
 
         return await call_next(request)
+
+
+# Origins a browser sends from a page served by this machine. Used both to let
+# such pages through the origin guard and as the only CORS-permitted origins.
+LOOPBACK_ORIGIN_REGEX = r"^https?://(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d+)?$"
+
+
+class LocalOriginGuardMiddleware:
+    """Turn away browser requests from pages that are not on this machine.
+
+    A server on a loopback address with no auth key is still reachable by any
+    web page the user opens: the page can POST to http://127.0.0.1:<port>/mcp,
+    and the Shell tool then runs as the user. MCP clients are not browsers and
+    send no Origin header, whereas a browser always does and a page cannot
+    forge it, so a foreign Origin is refused.
+
+    On a loopback bind the Host header must also name a loopback address.
+    Otherwise a page can rebind its own domain name to 127.0.0.1 and become
+    same-origin with the server, which no Origin check would catch.
+    """
+
+    def __init__(self, app: ASGIApp, *, host: str) -> None:
+        self.app = app
+        self.check_host = is_loopback_host(host)
+        # An origin naming the interface the server was told to bind is the
+        # server's own; a wildcard bind has no single name to allow.
+        specific = host.lower() not in ("", "0.0.0.0", "::")
+        self.own_host = host.lower() if specific and not self.check_host else None
+
+    @staticmethod
+    def _hostname(value: str, *, origin: bool) -> str | None:
+        try:
+            return urlparse(value if origin else f"//{value}").hostname
+        except ValueError:
+            return None
+
+    def _origin_allowed(self, origin: str) -> bool:
+        name = self._hostname(origin, origin=True)
+        return bool(name) and (is_loopback_host(name) or name == self.own_host)
+
+    def _host_allowed(self, host: str) -> bool:
+        name = self._hostname(host, origin=False)
+        return bool(name) and is_loopback_host(name)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            host = headers.get("host")
+            if origin is not None and not self._origin_allowed(origin):
+                reason = f"origin '{origin}' is not allowed"
+            elif self.check_host and host is not None and not self._host_allowed(host):
+                reason = f"host '{host}' is not allowed"
+            else:
+                reason = None
+            if reason:
+                response = JSONResponse({"error": f"Forbidden: {reason}"}, status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

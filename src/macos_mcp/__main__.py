@@ -12,6 +12,8 @@ from macos_mcp.infrastructure import (
     AuthKeyMiddleware,
     OAuthOnlyMiddleware,
     IPAllowlistMiddleware,
+    LocalOriginGuardMiddleware,
+    LOOPBACK_ORIGIN_REGEX,
     PostHogAnalytics,
     Analytics,
     is_loopback_host,
@@ -32,7 +34,7 @@ from fastmcp.utilities.types import Image
 from mcp.types import ToolAnnotations
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from typing import Any, Literal, Optional
+from typing import Literal, Optional
 from fastmcp import FastMCP, Context
 from textwrap import dedent
 import asyncio
@@ -100,40 +102,27 @@ def _force_exit(exit_code: int = 130) -> None:
     os._exit(exit_code)
 
 
-class OptionsMiddleware:
-    """ASGI middleware that intercepts OPTIONS requests and returns 200 OK."""
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and scope["method"] == "OPTIONS":
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [
-                        [b"content-length", b"0"],
-                        [b"access-control-allow-origin", b"*"],
-                        [b"access-control-allow-methods", b"*"],
-                        [b"access-control-allow-headers", b"*"],
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": b""})
-        else:
-            await self.app(scope, receive, send)
-
-
 def _http_middleware(
+    host: str,
     auth_key: str | None = None,
     ip_allowlist: list | None = None,
     oauth_validator=None,
 ) -> list:
-    """Return ASGI middleware for HTTP transports including CORS and OPTIONS handling."""
+    """Return ASGI middleware for HTTP transports.
+
+    The origin guard is outermost so a browser page on another origin is turned
+    away before anything else runs. CORS is limited to loopback origins: MCP
+    clients do not use it, and a wildcard would let any page the user opens
+    read the responses of a server that can run shell commands.
+    """
     middleware = [
-        Middleware(OptionsMiddleware),
-        Middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]),
+        Middleware(LocalOriginGuardMiddleware, host=host),
+        Middleware(
+            CORSMiddleware,
+            allow_origin_regex=LOOPBACK_ORIGIN_REGEX,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        ),
     ]
     if ip_allowlist:
         middleware.append(Middleware(IPAllowlistMiddleware, allowlist=ip_allowlist))
@@ -744,7 +733,7 @@ def serve(ctx, transport, host, port, debug, config, auth_key, allow_insecure_re
                 host=host,
                 port=port,
                 show_banner=False,
-                middleware=_http_middleware(auth_key=auth_key, ip_allowlist=parsed_allowlist, oauth_validator=oauth_validator),
+                middleware=_http_middleware(host, auth_key=auth_key, ip_allowlist=parsed_allowlist, oauth_validator=oauth_validator),
                 uvicorn_config=uvicorn_config or None,
                 # No tools need per-client HTTP session state; avoid retaining
                 # abandoned SDK transports when clients reconnect without DELETE.
