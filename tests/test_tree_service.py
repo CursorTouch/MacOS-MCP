@@ -675,3 +675,92 @@ class TestTreeTraversalStalls:
 
         assert outcomes["owner"] == ([], ["app"])
         assert outcomes["joiner"] == ([], ["app"])
+
+
+@pytest.mark.unit
+class TestDesktopCorrectionCycles:
+    @pytest.mark.parametrize("cycle", [("a", "a"), ("a", "b")])
+    def test_cyclic_label_chain(self, mocker, mock_tree_element_node, cycle):
+        """Stop before revisiting an AX element in a cyclic label chain."""
+        from macos_mcp.tree.service import ax
+
+        a, b = cycle
+        calls = []
+
+        def batch(element, attributes):
+            calls.append(element)
+            if len(calls) > 2:
+                raise AssertionError("label traversal did not stop on a cycle")
+            return {
+                ax.Attribute.Role: "AXGroup",
+                ax.Attribute.Children: [b if element == a else a],
+            }
+
+        mocker.patch.object(ax, "GetMultipleAttributeValues", side_effect=batch)
+        attrs = {"role": "AXGroup", "rect": None, "children": [a]}
+        result = Tree()._desktop_correction(attrs, mock_tree_element_node, "App")
+        assert result is mock_tree_element_node
+        assert calls == list(dict.fromkeys(cycle))
+
+    def test_cancelled_label_chain(self, mocker, mock_tree_element_node):
+        """Skip label lookup when the traversal is already cancelled."""
+        import threading
+
+        from macos_mcp.tree.service import ax
+
+        cancel = threading.Event()
+        cancel.set()
+        mocker.patch.object(Tree, "_local", threading.local())
+        Tree._local.cancel = cancel
+        batch = mocker.patch.object(
+            ax,
+            "GetMultipleAttributeValues",
+            side_effect=AssertionError("cancelled traversal continued"),
+        )
+        attrs = {"role": "AXCell", "rect": None, "children": ["a"]}
+        result = Tree()._desktop_correction(attrs, mock_tree_element_node, "App")
+        assert result is mock_tree_element_node
+        batch.assert_not_called()
+
+    @pytest.mark.parametrize("value", ["Label", ""])
+    def test_acyclic_label_chain(self, mocker, mock_tree_element_node, value):
+        """Preserve labels, including empty strings, on normal chains."""
+        from macos_mcp.tree.service import ax
+
+        batch = mocker.patch.object(
+            ax,
+            "GetMultipleAttributeValues",
+            side_effect=[
+                {ax.Attribute.Role: "AXGroup", ax.Attribute.Children: ["b"]},
+                {ax.Attribute.Role: "AXStaticText", ax.Attribute.Value: value},
+            ],
+        )
+        attrs = {
+            "role": "AXCell",
+            "rect": mock_tree_element_node.bounding_box,
+            "children": ["a"],
+        }
+        result = Tree()._desktop_correction(attrs, mock_tree_element_node, "App")
+        assert result.name == value
+        assert batch.call_count == 2
+
+    def test_cancel_during_label_chain(self, mocker, mock_tree_element_node):
+        """Stop before the next AX lookup when cancellation occurs mid-chain."""
+        import threading
+
+        from macos_mcp.tree.service import ax
+
+        cancel = threading.Event()
+        mocker.patch.object(Tree, "_local", threading.local())
+        Tree._local.cancel = cancel
+
+        def first_batch(element, attributes):
+            assert element == "a", "cancelled traversal continued"
+            cancel.set()
+            return {ax.Attribute.Role: "AXGroup", ax.Attribute.Children: ["b"]}
+
+        batch = mocker.patch.object(ax, "GetMultipleAttributeValues", side_effect=first_batch)
+        attrs = {"role": "AXCell", "rect": None, "children": ["a"]}
+        result = Tree()._desktop_correction(attrs, mock_tree_element_node, "App")
+        assert result is mock_tree_element_node
+        batch.assert_called_once()
